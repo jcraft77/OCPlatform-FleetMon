@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+# fleetmon - OpenClaw Fleet Monitor CLI
+from __future__ import annotations
+
+"""
+fleetmon - OpenClaw Fleet Monitor CLI
+
+Displays a Rich terminal dashboard showing all agents, their models,
+token usage, session state, and proxy health at a glance.
+"""
+
+import json
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+try:
+    from rich.console import Console
+    from rich.table import Table
+    from rich.panel import Panel
+    from rich.text import Text
+    from rich import box
+except ImportError:
+    print("Error: 'rich' is required. Install with: pip3 install rich", file=sys.stderr)
+    sys.exit(1)
+
+# ---------------------------------------------------------------------------
+# Config paths
+# ---------------------------------------------------------------------------
+
+OCPLATFORM_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
+CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
+PROXY_HEALTH_URL = "http://127.0.0.1:18801/health"
+
+# ---------------------------------------------------------------------------
+# Data loading
+# ---------------------------------------------------------------------------
+
+def load_json(path: Path) -> dict | None:
+    """Load a JSON file. Returns None on any failure."""
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def load_openclaw_config() -> dict:
+    """Load and return openclaw.json or empty dict."""
+    return load_json(OCPLATFORM_CONFIG) or {}
+
+
+def load_sessions() -> list[dict]:
+    """Run openclaw sessions --all-agents --json and return session list."""
+    try:
+        result = subprocess.run(
+            ["openclaw", "sessions", "--all-agents", "--json"],
+            capture_output=True, text=True, timeout=15,
+        )
+        # Strip any log lines before JSON (CLI may emit plugin logs to stdout)
+        stdout = result.stdout
+        json_start = stdout.find("{")
+        if json_start > 0:
+            stdout = stdout[json_start:]
+        return json.loads(stdout).get("sessions", [])
+    except Exception:
+        return []
+
+
+def load_claude_credentials() -> dict | None:
+    """Load Claude OAuth credentials."""
+    return load_json(CLAUDE_CREDENTIALS)
+
+
+def fetch_proxy_health() -> dict | None:
+    """Fetch billing proxy /health endpoint."""
+    try:
+        import urllib.request
+        req = urllib.request.Request(PROXY_HEALTH_URL, method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read())
+    except Exception:
+        return None
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def format_duration(ms: int | float | None) -> str:
+    """Format milliseconds into a human-readable duration."""
+    if ms is None:
+        return "\u2014"
+    seconds = int(ms / 1000)
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}m {seconds % 60}s"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{hours}h {minutes % 60}m"
+    days = hours // 24
+    return f"{days}d {hours % 24}h"
+
+
+def format_tokens(n: int | None) -> str:
+    """Format token count with K/M suffix."""
+    if n is None:
+        return "\u2014"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def format_time_ago(epoch_ms: int | None) -> str:
+    """Format an epoch-ms timestamp as relative time."""
+    if epoch_ms is None:
+        return "\u2014"
+    now_ms = int(time.time() * 1000)
+    return format_duration(now_ms - epoch_ms)
+
+
+def provider_badge(provider: str | None) -> Text:
+    """Return a styled Text badge for the provider type."""
+    if provider is None:
+        return Text("\u2014", style="dim")
+    p = provider.lower()
+    if "proxy" in p or "billing" in p:
+        return Text("PROXY", style="bold green")
+    elif "anthropic" in p:
+        return Text("DIRECT", style="bold yellow")
+    elif "openai" in p or "codex" in p:
+        return Text("DIRECT", style="bold cyan")
+    return Text(provider.upper(), style="bold")
+
+
+def model_short(model_str: str | None) -> str:
+    """Shorten a model identifier for display."""
+    if not model_str:
+        return "\u2014"
+    if "/" in model_str:
+        return model_str.split("/", 1)[1]
+    return model_str
+
+
+def tilde(path: str) -> str:
+    """Replace $HOME prefix with ~."""
+    home = str(Path.home())
+    if path.startswith(home):
+        return "~" + path[len(home):]
+    return path
+
+
+def pick_primary_session(sessions: list[dict], agent_id: str) -> dict | None:
+    """Most relevant session for an agent (most recent non-cron-run, non-subagent)."""
+    agent_sessions = [s for s in sessions if s.get("agentId") == agent_id]
+    if not agent_sessions:
+        return None
+    primary = [s for s in agent_sessions if ":run:" not in s.get("key", "")]
+    non_sub = [s for s in primary if ":subagent:" not in s.get("key", "")]
+    pool = non_sub or primary or agent_sessions
+    pool.sort(key=lambda s: s.get("updatedAt", 0), reverse=True)
+    return pool[0]
+
+# ---------------------------------------------------------------------------
+# Display builders
+# ---------------------------------------------------------------------------
+
+def build_global_panel(config: dict, creds: dict | None, proxy: dict | None) -> Panel:
+    """Build the Global / Infrastructure panel."""
+    defaults = config.get("agents", {}).get("defaults", {})
+    default_model = defaults.get("model", {})
+    primary = default_model.get("primary", "\u2014")
+    fallbacks = default_model.get("fallbacks", [])
+
+    lines: list[Text] = []
+
+    lines.append(Text.assemble(
+        ("Default Primary:  ", "bold"),
+        (primary, "cyan"),
+    ))
+    if fallbacks:
+        lines.append(Text.assemble(
+            ("Default Fallbacks: ", "bold"),
+            (" \u2192 ".join(fallbacks), "dim"),
+        ))
+
+    lines.append(Text(""))
+
+    # Claude OAuth credentials
+    cred_path = tilde(str(CLAUDE_CREDENTIALS))
+    if creds:
+        oauth = creds.get("claudeAiOauth", {})
+        sub_type = oauth.get("subscriptionType", "?")
+        rate_tier = oauth.get("rateLimitTier", "?")
+        expires_at = oauth.get("expiresAt")
+
+        if expires_at:
+            ttl_ms = expires_at - int(time.time() * 1000)
+            if ttl_ms > 0:
+                ttl_str = format_duration(ttl_ms)
+                ttl_style = "green" if ttl_ms > 3600000 else ("yellow" if ttl_ms > 1800000 else "red bold")
+            else:
+                ttl_str = "EXPIRED"
+                ttl_style = "red bold"
+        else:
+            ttl_str = "?"
+            ttl_style = "dim"
+
+        lines.append(Text.assemble(("Claude Token:     ", "bold"), (cred_path, "dim")))
+        lines.append(Text.assemble(
+            ("  Subscription:   ", "bold"),
+            (sub_type, "green" if sub_type == "max" else "yellow"),
+            ("  \u2502  Rate Tier: ", "dim"),
+            (rate_tier, "dim"),
+        ))
+        lines.append(Text.assemble(("  Token TTL:      ", "bold"), (ttl_str, ttl_style)))
+    else:
+        lines.append(Text.assemble(
+            ("Claude Token:     ", "bold"),
+            ("NOT FOUND", "red bold"),
+            (f"  ({cred_path})", "dim"),
+        ))
+
+    lines.append(Text(""))
+
+    # Proxy health
+    if proxy:
+        status = proxy.get("status", "?")
+        uptime = proxy.get("uptime", "?")
+        reqs = proxy.get("requestsServed", "?")
+        tok_exp = proxy.get("tokenExpiresInHours", "?")
+        pats = proxy.get("replacementPatterns", "?")
+        rev = proxy.get("reverseMapPatterns", "?")
+        status_style = "green bold" if status == "ok" else "red bold"
+        lines.append(Text.assemble(
+            ("Billing Proxy:    ", "bold"),
+            (status.upper(), status_style),
+            (f"  \u2502  Uptime: {uptime}  \u2502  Requests: {reqs}", "dim"),
+        ))
+        try:
+            hrs = float(str(tok_exp).replace("h", ""))
+            exp_style = "green" if hrs > 2 else "yellow"
+        except ValueError:
+            exp_style = "dim"
+        lines.append(Text.assemble(
+            ("  Token Expires:  ", "bold"),
+            (f"{tok_exp}h", exp_style),
+            (f"  \u2502  Patterns: {pats} fwd / {rev} rev", "dim"),
+        ))
+    else:
+        lines.append(Text.assemble(
+            ("Billing Proxy:    ", "bold"),
+            ("UNREACHABLE", "red bold"),
+            (f"  ({PROXY_HEALTH_URL})", "dim"),
+        ))
+
+    content = Text("\n").join(lines)
+    return Panel(content, title="[bold white]\u2699  Global / Infrastructure[/]", border_style="blue", padding=(1, 2))
+
+
+def build_agent_table(config: dict, sessions: list[dict], verbose: bool = False) -> Table:
+    """Build the agent fleet table."""
+    table = Table(
+        title="\U0001f916  Agent Fleet",
+        box=box.SIMPLE_HEAVY,
+        title_style="bold white",
+        border_style="bright_blue",
+        header_style="bold bright_white on dark_blue",
+        padding=(0, 1),
+        expand=False,
+    )
+    table.add_column("Agent", style="bold", no_wrap=True)
+    table.add_column("Session Model", no_wrap=True)
+    table.add_column("Route", justify="center", no_wrap=True)
+    table.add_column("Cfg Primary", no_wrap=True)
+    table.add_column("Fallbacks")
+    table.add_column("Tokens", justify="right", no_wrap=True)
+    table.add_column("Ctx", justify="right", no_wrap=True)
+    table.add_column("Idle", justify="right", no_wrap=True)
+    if verbose:
+        table.add_column("Session Key", style="dim")
+
+    agents = config.get("agents", {}).get("list", [])
+    defaults = config.get("agents", {}).get("defaults", {})
+    default_model = defaults.get("model", {})
+
+    for agent in agents:
+        agent_id = agent.get("id", "?")
+        agent_name = agent.get("name", agent_id)
+        agent_model = agent.get("model", {})
+        # model can be a string (flat) or object (with primary/fallbacks)
+        if isinstance(agent_model, str):
+            cfg_primary = agent_model
+            cfg_fallbacks = default_model.get("fallbacks", []) if isinstance(default_model, dict) else []
+        else:
+            if not isinstance(agent_model, dict):
+                agent_model = {}
+            dm = default_model if isinstance(default_model, dict) else {"primary": default_model}
+            cfg_primary = agent_model.get("primary", dm.get("primary", "\u2014"))
+            cfg_fallbacks = agent_model.get("fallbacks", dm.get("fallbacks", []))
+        fallback_str = " \u2192 ".join(model_short(f) for f in cfg_fallbacks) if cfg_fallbacks else "\u2014"
+
+        session = pick_primary_session(sessions, agent_id)
+        # Derive provider from config for route badge when no session exists
+        cfg_provider = cfg_primary.split("/")[0] if "/" in cfg_primary else None
+
+        if session:
+            sess_model_display = session.get("model", "?")
+            override = session.get("modelOverride")
+            if override and override != session.get("model"):
+                sess_model_display = f"{sess_model_display} \u2192 {override}"
+
+            effective_provider = session.get("providerOverride") or session.get("modelProvider")
+            # If config model specifies a provider prefix, prefer that over stale session metadata
+            if cfg_provider and cfg_provider != effective_provider:
+                route = provider_badge(cfg_provider)
+            else:
+                route = provider_badge(effective_provider)
+
+            total_tokens = session.get("totalTokens")
+            context_tokens = session.get("contextTokens")
+            idle = format_time_ago(session.get("updatedAt"))
+            sess_key = session.get("key", "\u2014")
+        else:
+            sess_model_display = "\u2014"
+            # Fall back to configured provider so route is visible even without a session
+            route = provider_badge(cfg_provider) if cfg_provider else Text("NONE", style="dim")
+            total_tokens = None
+            context_tokens = None
+            idle = "\u2014"
+            sess_key = "\u2014"
+
+        if session and session.get("ageMs") is not None:
+            age_ms = session["ageMs"]
+            if age_ms < 300_000:
+                name_style = "bold green"
+            elif age_ms < 3600_000:
+                name_style = "bold yellow"
+            else:
+                name_style = "bold dim"
+        else:
+            name_style = "bold dim"
+
+        row = [
+            Text(agent_name, style=name_style),
+            sess_model_display,
+            route,
+            model_short(cfg_primary),
+            fallback_str,
+            format_tokens(total_tokens),
+            format_tokens(context_tokens),
+            idle,
+        ]
+        if verbose:
+            row.append(sess_key)
+        table.add_row(*row)
+
+    return table
+
+
+def build_session_summary(sessions: list[dict]) -> Panel:
+    """Build a compact summary of session stats."""
+    now_ms = int(time.time() * 1000)
+    total = len(sessions)
+    active_5m = sum(1 for s in sessions if (now_ms - s.get("updatedAt", 0)) < 300_000)
+    active_1h = sum(1 for s in sessions if (now_ms - s.get("updatedAt", 0)) < 3600_000)
+
+    providers: dict[str, int] = {}
+    for s in sessions:
+        p = s.get("modelProvider", "unknown")
+        providers[p] = providers.get(p, 0) + 1
+
+    total_tokens = sum(s.get("totalTokens", 0) or 0 for s in sessions)
+
+    stale = total - active_1h
+
+    parts = [
+        f"[bold]Sessions:[/] {total} ({active_1h} active, {stale} stale)",
+        f"[bold]Active <5m:[/] [green]{active_5m}[/]",
+        f"[bold]Active <1h:[/] [yellow]{active_1h}[/]",
+        f"[bold]Tokens:[/] {format_tokens(total_tokens)} [dim](session-lifetime totals, no cache breakdown available)[/]",
+    ]
+    prov_parts = [f"{k}: {v}" for k, v in sorted(providers.items(), key=lambda x: -x[1])]
+    sep = " \u2502 "
+    prov_line = sep.join(prov_parts)
+    content = "  \u00b7  ".join(parts) + "\n" + f"[bold]By provider:[/] {prov_line}"
+    return Panel(content, title="[bold white]\U0001f4ca  Session Summary[/]", border_style="dim", padding=(0, 2))
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    # Use wider width if terminal detection fails (non-interactive)
+    import shutil
+    term_width = shutil.get_terminal_size((160, 24)).columns
+    console = Console(width=term_width)
+
+    if "--help" in sys.argv or "-h" in sys.argv:
+        console.print("[bold]fleetmon[/] \u2014 OpenClaw Fleet Monitor")
+        console.print()
+        console.print("Usage: fleetmon [options]")
+        console.print()
+        console.print("Options:")
+        console.print("  -h, --help     Show this help")
+        console.print("  --no-proxy     Skip proxy health check")
+        console.print("  --json         Output raw data as JSON (no Rich UI)")
+        console.print("  -v, --verbose  Show session keys column")
+        console.print()
+        return
+
+    skip_proxy = "--no-proxy" in sys.argv
+    raw_json = "--json" in sys.argv
+    verbose = "-v" in sys.argv or "--verbose" in sys.argv
+
+    # Load all data sources
+    config = load_openclaw_config()
+    if not config:
+        console.print(f"[red bold]Error:[/] Could not load {OCPLATFORM_CONFIG}")
+        sys.exit(1)
+
+    sessions = load_sessions()
+    creds = load_claude_credentials()
+    proxy_health = fetch_proxy_health() if not skip_proxy else None
+
+    # JSON mode - no Rich rendering
+    if raw_json:
+        output = {
+            "agents": config.get("agents", {}),
+            "sessions": sessions,
+            "credentials": {
+                "path": str(CLAUDE_CREDENTIALS),
+                "exists": creds is not None,
+                "subscriptionType": (creds.get("claudeAiOauth", {}).get("subscriptionType")
+                                     if creds else None),
+                "expiresAt": (creds.get("claudeAiOauth", {}).get("expiresAt")
+                              if creds else None),
+            },
+            "proxy": proxy_health,
+        }
+        print(json.dumps(output, indent=2, default=str))
+        return
+
+    # Rich dashboard
+    console.print()
+    console.print("[bold bright_white]fleetmon \u2014 OpenClaw Fleet Monitor[/]")
+    console.print()
+    console.print(build_global_panel(config, creds, proxy_health))
+    console.print()
+    console.print(build_agent_table(config, sessions, verbose=verbose))
+    console.print()
+    console.print(build_session_summary(sessions))
+    console.print()
+    console.print(f"[dim]Generated at {datetime.now().strftime('%Y-%m-%d %H:%M:%S %Z')}[/]")
+    console.print()
+
+
+if __name__ == "__main__":
+    main()
